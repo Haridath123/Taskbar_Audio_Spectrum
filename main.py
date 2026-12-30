@@ -94,8 +94,8 @@ LOW_CUT_FREQ = 30.0       # Hz where the roll-off smoothly reaches 1.0x
 LOW_CUT_ZERO = 20.0       # Hz where the taper smoothly reaches 0.0x
 
 # Post-AGC high-frequency boost config
-HIGH_BOOST_FREQ = 10000.0 # Hz where the lift starts
-HIGH_BOOST_DB = 6.0       # dB/octave lift above HIGH_BOOST_FREQ (~2x at 20 kHz)
+HIGH_BOOST_FREQ = 7000.0 # Hz where the lift starts
+HIGH_BOOST_DB = 10.0       # dB/octave lift above HIGH_BOOST_FREQ (~2x at 20 kHz)
 
 
 def next_pow2(n):
