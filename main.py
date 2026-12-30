@@ -1,5 +1,8 @@
 import ctypes
 from ctypes import wintypes
+import configparser
+import os
+import sys
 import threading
 import time
 import numpy as np
@@ -8,6 +11,109 @@ import win32api
 import win32gui
 import win32con
 import pyaudiowpatch as pyaudio
+
+# Resolve folder next to the .exe (when frozen) or script (when running via Python)
+if getattr(sys, 'frozen', False):
+    APP_DIR = os.path.dirname(sys.executable)
+else:
+    APP_DIR = os.path.dirname(os.path.abspath(__file__))
+
+CONFIG_PATH = os.path.join(APP_DIR, "config.ini")
+
+DEFAULT_CONFIG = """\
+[Window]
+# Window title (internal identifier)
+win_name = Live Audio Spectrum
+# Width and height in pixels (width also sets horizontal graph resolution 1:1)
+width = 750
+height = 47
+# Horizontal X position on the taskbar (auto-clamped to screen width)
+pos_x = 830
+# Background opacity: 0 = fully transparent, 255 = solid black
+bg_alpha = 0
+# Shaded fill opacity under the curve: 0 = outline only, 255 = solid fill
+fill_alpha = 255
+
+[Audio]
+# Real audio FFT window size (larger = sharper bass resolution, slightly more latency)
+fft_size = 1024
+# Samples per audio callback (256 = ~5.3 ms at 48 kHz; lower = snappier response)
+chunk_size = 256
+# Visible frequency range in Hz (left edge to right edge, logarithmic scale)
+min_freq = 20.0
+max_freq = 20000.0
+# Overall base height multiplier before AGC
+gain_scale = 3.0
+
+[AGC]
+# Per-band Automatic Gain Control (keeps quiet songs visible and loud songs controlled)
+# Seconds for each band's peak tracker to fall back down (higher = steadier, lower = faster pumping)
+decay_tau = 6.0
+# Max boost multiplier cap above gain_scale (lower = less over-amplification on sudden hits)
+max_boost = 10.0
+# Raw FFT magnitude cutoff to keep silence/hiss flat at the bottom
+noise_floor = 0.0003
+
+[Shaping]
+# Post-AGC low-frequency smooth S-curve roll-off (tapers sub-bass cleanly to 0)
+# Hz where the roll-off reaches 1.0x (full level)
+low_cut_freq = 30.0
+# Hz where the taper reaches 0.0x (silent)
+low_cut_zero = 20.0
+
+# Post-AGC low-frequency gain slope (affects frequencies below low_gain_freq)
+# Hz where the low-end slope starts
+low_gain_freq = 200.0
+# dB per octave below low_gain_freq (+ boosts bass, - cuts bass, 0 = flat)
+low_gain_db = -2.0
+
+# Post-AGC high-frequency boost slope (affects frequencies above high_boost_freq)
+# Hz where the high-end lift starts
+high_boost_freq = 3000.0
+# dB per octave lift above high_boost_freq (0 = flat)
+high_boost_db = 5.0
+"""
+
+
+def load_config():
+    """Create config.ini if missing, then load all settings with safe fallbacks."""
+    if not os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+                f.write(DEFAULT_CONFIG)
+            print(f"Created default config: {CONFIG_PATH}")
+        except Exception as e:
+            print(f"Warning: Could not create config.ini ({e}). Using built-in defaults.")
+
+    cfg = configparser.ConfigParser()
+    try:
+        cfg.read(CONFIG_PATH, encoding="utf-8")
+    except Exception as e:
+        print(f"Warning: Could not parse config.ini ({e}). Using built-in defaults.")
+
+    return {
+        "win_name": cfg.get("Window", "win_name", fallback="Live Audio Spectrum"),
+        "width": cfg.getint("Window", "width", fallback=750),
+        "height": cfg.getint("Window", "height", fallback=47),
+        "pos_x": cfg.getint("Window", "pos_x", fallback=830),
+        "bg_alpha": cfg.getint("Window", "bg_alpha", fallback=0),
+        "fill_alpha": cfg.getint("Window", "fill_alpha", fallback=255),
+        "fft_size": cfg.getint("Audio", "fft_size", fallback=1024),
+        "chunk_size": cfg.getint("Audio", "chunk_size", fallback=256),
+        "min_freq": cfg.getfloat("Audio", "min_freq", fallback=20.0),
+        "max_freq": cfg.getfloat("Audio", "max_freq", fallback=20000.0),
+        "gain_scale": cfg.getfloat("Audio", "gain_scale", fallback=3.0),
+        "agc_decay_tau": cfg.getfloat("AGC", "decay_tau", fallback=6.0),
+        "agc_max_boost": cfg.getfloat("AGC", "max_boost", fallback=10.0),
+        "agc_noise_floor": cfg.getfloat("AGC", "noise_floor", fallback=0.0003),
+        "low_cut_freq": cfg.getfloat("Shaping", "low_cut_freq", fallback=30.0),
+        "low_cut_zero": cfg.getfloat("Shaping", "low_cut_zero", fallback=20.0),
+        "low_gain_freq": cfg.getfloat("Shaping", "low_gain_freq", fallback=200.0),
+        "low_gain_db": cfg.getfloat("Shaping", "low_gain_db", fallback=-2.0),
+        "high_boost_freq": cfg.getfloat("Shaping", "high_boost_freq", fallback=3000.0),
+        "high_boost_db": cfg.getfloat("Shaping", "high_boost_db", fallback=5.0),
+    }
+
 
 # Hardware / Win32 access
 gdi32 = ctypes.WinDLL('gdi32')
@@ -71,37 +177,6 @@ class BLENDFUNCTION(ctypes.Structure):
     ]
 
 
-# Window & visual config
-WIN_NAME = "Live Audio Spectrum"
-W, H = 750, 47            # Graph horizontal resolution scales 1:1 with W
-BG_ALPHA = 0              # 0 = fully transparent background, 255 = solid black
-FILL_ALPHA = 255          # 0 = outline only, 255 = solid fill under the curve
-
-# Audio / FFT config
-FFT_SIZE = 1024           # Real audio window (sets true frequency resolution & bass width)
-CHUNK_SIZE = 256          # Samples per audio callback (~5.3 ms at 48 kHz)
-MIN_FREQ = 20.0           # Hz (left edge)
-MAX_FREQ = 20000.0        # Hz (right edge)
-GAIN_SCALE = 3            # Overall height multiplier
-
-# Per-band AGC config
-AGC_DECAY_TAU = 6.0       # Seconds for each band's peak tracker to fall back down
-AGC_MAX_BOOST = 10.0      # Max boost multiplier cap above GAIN_SCALE (~29.5 dB)
-AGC_NOISE_FLOOR = 0.0003  # Raw FFT magnitude cutoff to keep hiss/silence flat
-
-# Post-AGC low-frequency smooth S-curve roll-off (no sharp corner)
-LOW_CUT_FREQ = 30.0       # Hz where the roll-off smoothly reaches 1.0x
-LOW_CUT_ZERO = 20.0       # Hz where the taper smoothly reaches 0.0x
-
-# Post-AGC low-frequency gain config (supports both boost and cut)
-LOW_GAIN_FREQ = 200.0     # Hz where the low-end slope starts (affects frequencies below this)
-LOW_GAIN_DB = -2.0         # dB/octave below LOW_GAIN_FREQ (+ boosts bass, - cuts bass, 0 = flat)
-
-# Post-AGC high-frequency boost config
-HIGH_BOOST_FREQ = 3000.0  # Hz where the lift starts
-HIGH_BOOST_DB = 5.0      # dB/octave lift above HIGH_BOOST_FREQ (~2x at 20 kHz)
-
-
 def next_pow2(n):
     return 1 << (max(1, int(n)) - 1).bit_length()
 
@@ -131,27 +206,32 @@ def get_loopback_device(p):
 
 
 def main():
+    cfg = load_config()
+    print(f"Config: {CONFIG_PATH}")
+
     # Sanitize user-configurable parameters so extreme values won't break rendering or math
-    w = max(16, int(W))
-    h = max(8, int(H))
-    bg_alpha = int(np.clip(BG_ALPHA, 0, 255))
-    fill_alpha = int(np.clip(FILL_ALPHA, 0, 255))
-    fft_size = max(64, int(FFT_SIZE))
-    chunk_size = max(16, int(CHUNK_SIZE))
-    gain_scale = max(0.0, float(GAIN_SCALE))
+    win_name = cfg["win_name"] or "Live Audio Spectrum"
+    w = max(16, int(cfg["width"]))
+    h = max(8, int(cfg["height"]))
+    pos_x = int(cfg["pos_x"])
+    bg_alpha = int(np.clip(cfg["bg_alpha"], 0, 255))
+    fill_alpha = int(np.clip(cfg["fill_alpha"], 0, 255))
+    fft_size = max(64, int(cfg["fft_size"]))
+    chunk_size = max(16, int(cfg["chunk_size"]))
+    gain_scale = max(0.0, float(cfg["gain_scale"]))
     gain_scale_f = np.float32(gain_scale)
 
-    agc_decay_tau = max(0.05, float(AGC_DECAY_TAU))
-    agc_max_boost = max(1.0, float(AGC_MAX_BOOST))
-    agc_noise_floor = np.float32(max(0.0, float(AGC_NOISE_FLOOR)))
+    agc_decay_tau = max(0.05, float(cfg["agc_decay_tau"]))
+    agc_max_boost = max(1.0, float(cfg["agc_max_boost"]))
+    agc_noise_floor = np.float32(max(0.0, float(cfg["agc_noise_floor"])))
     agc_floor = np.float32(1.0 / agc_max_boost)
 
-    low_cut_freq = max(1.0, float(LOW_CUT_FREQ))
-    low_cut_zero = max(1.0, float(LOW_CUT_ZERO))
-    low_gain_freq = max(1.0, float(LOW_GAIN_FREQ))
-    low_gain_db = float(LOW_GAIN_DB)
-    high_boost_freq = max(1.0, float(HIGH_BOOST_FREQ))
-    high_boost_db = max(0.0, float(HIGH_BOOST_DB))
+    low_cut_freq = max(1.0, float(cfg["low_cut_freq"]))
+    low_cut_zero = max(1.0, float(cfg["low_cut_zero"]))
+    low_gain_freq = max(1.0, float(cfg["low_gain_freq"]))
+    low_gain_db = float(cfg["low_gain_db"])
+    high_boost_freq = max(1.0, float(cfg["high_boost_freq"]))
+    high_boost_db = max(0.0, float(cfg["high_boost_db"]))
 
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -181,8 +261,8 @@ def main():
 
     # Clamp frequency range safely to [1 Hz, Nyquist] and swap if reversed
     nyquist = max(2.0, sample_rate / 2.0)
-    min_f = float(MIN_FREQ)
-    max_f = float(MAX_FREQ)
+    min_f = float(cfg["min_freq"])
+    max_f = float(cfg["max_freq"])
     if min_f > max_f:
         min_f, max_f = max_f, min_f
     min_f = min(max(1.0, min_f), nyquist - 1.0)
@@ -263,13 +343,13 @@ def main():
         # Position on taskbar, clamped on screen
         screen_w = win32api.GetSystemMetrics(0)
         screen_h = win32api.GetSystemMetrics(1)
-        hist_x = max(0, min(830, screen_w - w))
+        hist_x = max(0, min(pos_x, screen_w - w))
         hist_y = max(0, screen_h - h - 1)
 
-        cv2.namedWindow(WIN_NAME, cv2.WINDOW_NORMAL)
+        cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
         cv2.waitKey(10)
 
-        hwnd = win32gui.FindWindow(None, WIN_NAME)
+        hwnd = win32gui.FindWindow(None, win_name)
         if hwnd:
             win32gui.SetWindowLong(hwnd, win32con.GWL_STYLE, win32con.WS_POPUP | win32con.WS_VISIBLE)
             exstyle = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
