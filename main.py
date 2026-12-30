@@ -82,20 +82,24 @@ FFT_SIZE = 1024           # Real audio window (sets true frequency resolution & 
 CHUNK_SIZE = 256          # Samples per audio callback (~5.3 ms at 48 kHz)
 MIN_FREQ = 20.0           # Hz (left edge)
 MAX_FREQ = 20000.0        # Hz (right edge)
-GAIN_SCALE = 4         # Overall height multiplier
+GAIN_SCALE = 3            # Overall height multiplier
 
 # Per-band AGC config
-AGC_DECAY_TAU = 2.5       # Seconds for each band's peak tracker to fall back down
-AGC_MAX_BOOST = 30.0      # Max boost multiplier cap above GAIN_SCALE (~29.5 dB)
+AGC_DECAY_TAU = 6.0       # Seconds for each band's peak tracker to fall back down
+AGC_MAX_BOOST = 10.0      # Max boost multiplier cap above GAIN_SCALE (~29.5 dB)
 AGC_NOISE_FLOOR = 0.0003  # Raw FFT magnitude cutoff to keep hiss/silence flat
 
 # Post-AGC low-frequency smooth S-curve roll-off (no sharp corner)
 LOW_CUT_FREQ = 30.0       # Hz where the roll-off smoothly reaches 1.0x
 LOW_CUT_ZERO = 20.0       # Hz where the taper smoothly reaches 0.0x
 
+# Post-AGC low-frequency gain config (supports both boost and cut)
+LOW_GAIN_FREQ = 200.0     # Hz where the low-end slope starts (affects frequencies below this)
+LOW_GAIN_DB = -2.0         # dB/octave below LOW_GAIN_FREQ (+ boosts bass, - cuts bass, 0 = flat)
+
 # Post-AGC high-frequency boost config
-HIGH_BOOST_FREQ = 7000.0 # Hz where the lift starts
-HIGH_BOOST_DB = 10.0       # dB/octave lift above HIGH_BOOST_FREQ (~2x at 20 kHz)
+HIGH_BOOST_FREQ = 3000.0  # Hz where the lift starts
+HIGH_BOOST_DB = 5.0      # dB/octave lift above HIGH_BOOST_FREQ (~2x at 20 kHz)
 
 
 def next_pow2(n):
@@ -144,6 +148,8 @@ def main():
 
     low_cut_freq = max(1.0, float(LOW_CUT_FREQ))
     low_cut_zero = max(1.0, float(LOW_CUT_ZERO))
+    low_gain_freq = max(1.0, float(LOW_GAIN_FREQ))
+    low_gain_db = float(LOW_GAIN_DB)
     high_boost_freq = max(1.0, float(HIGH_BOOST_FREQ))
     high_boost_db = max(0.0, float(HIGH_BOOST_DB))
 
@@ -201,6 +207,7 @@ def main():
         f"Range: {min_f:.0f}-{max_f:.0f} Hz | Gain: {gain_scale:g} | "
         f"AGC: tau={agc_decay_tau:g}s, max={agc_max_boost:g}x, floor={float(agc_noise_floor):g} | "
         f"Low cut: {low_cut_zero:.0f}->{low_cut_freq:.0f} Hz smooth | "
+        f"Low gain: {low_gain_db:+g} dB/oct <{low_gain_freq:.0f} Hz | "
         f"High boost: +{high_boost_db:g} dB/oct >{high_boost_freq:.0f} Hz"
     )
     print("Press Ctrl+C to exit.")
@@ -335,9 +342,12 @@ def main():
         else:
             low_cut = np.ones_like(bin_centers, dtype=np.float64)
 
+        # Smooth +/-dB/octave gain below LOW_GAIN_FREQ (post-AGC)
+        low_gain = np.maximum(1.0, low_gain_freq / bin_centers) ** (low_gain_db / 6.0206)
+
         # Smooth +dB/octave boost above HIGH_BOOST_FREQ (post-AGC)
         high_boost = np.maximum(1.0, bin_centers / high_boost_freq) ** (high_boost_db / 6.0206)
-        post_agc_gain = (low_cut * high_boost).astype(np.float32)
+        post_agc_gain = (low_cut * low_gain * high_boost).astype(np.float32)
 
         # Scale horizontal AGC envelope blur to ~0.2 octaves so bass hills stay round
         octaves = max(float(np.log2(max_f / min_f)), 0.5)
